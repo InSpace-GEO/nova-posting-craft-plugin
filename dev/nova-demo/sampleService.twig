@@ -1,0 +1,30 @@
+<main>
+{% if entry.sampleSectionsMixed is defined %}<style>.hero h1,.hero .intro,.hero a,.decoration { opacity:0 }</style>{% endif %}
+<div class="hero"><span class="decoration"></span><h1>{{ entry.title }}</h1>
+<div class="intro">
+<div>{{ entry.sampleIntro|striptags|e }}</div>
+<div>{{ entry.sampleIntro|striptags|e }}</div>
+<div class="summary">{% for part in entry.sampleIntro|split('</p><p>') %}{% if not loop.first %}<br>{% endif %}{{ part|striptags|e }}{% endfor %}</div>
+</div></div>
+{% for group in entry.sampleSectionsMixed is defined ? entry.sampleSectionsMixed.all() : [null] %}
+{% if group and group.type.handle == 'sampleInsert' %}
+    {% if group.sampleMode.value == 'action' %}
+        <aside class="shared-action">{{ group.sampleRelated.one().title }}</aside>
+    {% else %}
+        <aside class="automatic-reviews">{{ craft.entries.section('sampleSharedText').siteId(entry.siteId).slug('feedback').one().title }}</aside>
+    {% endif %}
+{% else %}
+{% set columns = group ? group.sampleCells : entry.sampleColumns %}
+{% for block in columns.all() %}
+<section>{% if group %}<h2 class="section-title">{{ block.sampleHeading|striptags|e }}</h2>{% else %}<h3>{{ block.title }}</h3>{% endif %}{{ block.sampleCopy|raw }}</section>
+{% endfor %}
+{% set buttons = group ? columns.one().sampleContactButtons : (entry.sampleContactButtons is defined ? entry.sampleContactButtons : entry.sampleButtons) %}
+{% for button in buttons.all() %}
+<a href="{{ button.demoHyperCta.url }}">{{ button.demoHyperCta.text }}</a>
+{% if button.sampleEmail is defined %}<a href="{{ button.sampleEmail.url }}">{{ button.sampleEmail.text }}</a>{% endif %}
+{% endfor %}
+{% endif %}
+{% endfor %}
+{% if entry.adviesThemas is defined %}{% for topic in entry.adviesThemas.all() %}<a href="{{ topic.url }}">{{ topic.title }}</a>{% endfor %}{% endif %}
+{% if entry.sampleGallery is defined %}{% for picture in entry.sampleGallery.all() %}<img src="{{ picture.url }}" alt="{{ picture.title }}">{% endfor %}{% endif %}
+</main>

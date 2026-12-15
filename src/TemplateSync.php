@@ -9,10 +9,22 @@ final class TemplateSync
     {
         $section = $entry->getSection();
         $settings = $section->getSiteSettings()[$entry->siteId] ?? null;
-        if ($section->type !== \craft\models\Section::TYPE_CHANNEL || !$settings?->hasUrls
-            || !preg_match('~^((?:[A-Za-z0-9_-]+/)+)\{slug\}$~D',(string)$settings->uriFormat,$match)) { return null; }
+        if (!$settings?->hasUrls || !$entry->slug) { return null; }
+        $format = (string)$settings->uriFormat;
+        if ($section->type === 'structure' && version_compare(\Craft::$app->getVersion(),'5.0','>=')) {
+            try { $prefix = StructurePlacement::capture($entry)['prefix']; }
+            catch (RuntimeException) { return null; }
+        } elseif ($section->type === 'channel' && preg_match('~^((?:[A-Za-z0-9_-]+/)+)\{slug\}$~D',$format,$match)) {
+            $prefix = $match[1];
+        } elseif ($section->type === 'channel' && preg_match('~^((?:[A-Za-z0-9_-]+/)+)\{([A-Za-z_]\w*)\.one\(\)\.slug\}/\{slug\}$~D',$format,$match)
+            && $entry->getFieldLayout()->getFieldByHandle($match[2]) instanceof \craft\fields\Categories) {
+            $category = $entry->getFieldValue($match[2])->one();
+            if (!$category) { return null; }
+            $prefix = $match[1].$category->slug.'/';
+        } else { return null; }
+        if (!preg_match('~^(?:[A-Za-z0-9_-]+/)+$~D',$prefix)) { return null; }
         $base = rtrim($entry->getSite()->getBaseUrl(),'/');
-        if ($entry->getUrl() !== $base.'/'.$match[1].$entry->slug
+        if ($entry->getUrl() !== $base.'/'.$prefix.$entry->slug
             || !DraftWriter::siteOwnsUrl($entry->siteId,$entry->getUrl(),\Craft::$app->getSites()->getAllSites(false))) { return null; }
         if (!DraftWriter::writesToSingleSite($entry)) {
             if ($section->propagationMethod !== 'custom' && (!enum_exists(\craft\enums\PropagationMethod::class) || $section->propagationMethod !== \craft\enums\PropagationMethod::Custom)) { return null; }
@@ -23,7 +35,7 @@ final class TemplateSync
         }
         $path = parse_url($base,PHP_URL_PATH) ?? '';
         if (!preg_match('~^(?:/[A-Za-z0-9_-]+)*$~D',$path)) { return null; }
-        $prefix = $path.'/'.$match[1];
+        $prefix = $path.'/'.$prefix;
         return strlen($prefix) <= 512 ? ['path_prefix'=>$prefix,'installation_path'=>$path.'/'] : null;
     }
 
@@ -149,6 +161,7 @@ final class TemplateSync
                     throw new RuntimeException('The remote template changed. Review it before synchronizing.');
                 }
             } elseif (!$matches || ($local['omissions'] ?? []) !== $projection['omissions']
+                || self::canonical($local['category_groups'] ?? []) !== self::canonical($projection['category_groups'] ?? [])
                 || self::canonical($local['asset_volumes'] ?? []) !== self::canonical($projection['asset_volumes'] ?? [])
                 || self::canonical($local['instances'] ?? []) !== self::canonical($projection['instances'] ?? [])
                 || ($local['example_hash'] ?? null) !== $exampleHash
@@ -166,6 +179,7 @@ final class TemplateSync
         $id = $remote['id'];
         $authority = ['scope'=>$scope,'type'=>$type,'template'=>$input,'targets'=>$projection['targets'],'omissions'=>$projection['omissions']];
         if (isset($projection['example'])) { $authority['example'] = $projection['example']; }
+        if (isset($projection['category_groups'])) { $authority['category_groups'] = $projection['category_groups']; }
         if (isset($projection['asset_volumes'])) { $authority['asset_volumes'] = $projection['asset_volumes']; }
         if (isset($projection['instances'])) { $authority['instances'] = $projection['instances']; }
         $frozen = "$dir/$id-".$remote['revision'].'.json';
@@ -174,7 +188,7 @@ final class TemplateSync
                 throw new RuntimeException('This remote revision already identifies a different native layout.');
             }
         } else { self::store($frozen, $authority); }
-        self::store($file, ['id'=>$id,'revision'=>$remote['revision'],'layout_revision'=>$projection['revision'],'omissions'=>$projection['omissions'],'source'=>$scope,'asset_volumes'=>$projection['asset_volumes'] ?? [],'example_hash'=>$exampleHash,'instances'=>$projection['instances'] ?? []]);
+        self::store($file, ['id'=>$id,'revision'=>$remote['revision'],'layout_revision'=>$projection['revision'],'omissions'=>$projection['omissions'],'source'=>$scope,'category_groups'=>$projection['category_groups'] ?? [],'asset_volumes'=>$projection['asset_volumes'] ?? [],'example_hash'=>$exampleHash,'instances'=>$projection['instances'] ?? []]);
         if ($selected === null) {
             if ($route === null) { $settings['defaults'][$type] = $id; }
             else { $settings['routes'][] = $route + ['page_type'=>$type,'template_id'=>$id]; }

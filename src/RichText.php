@@ -112,11 +112,16 @@ final class RichText
         return in_array(trim(substr($tag,$cursor)),['>','/>'],true) ? $attributes : null;
     }
 
+    public static function parentHandle(string $key): string
+    {
+        return implode(':',array_slice(explode(':',$key),1,-2));
+    }
+
     public static function groups(array $plan): array
     {
         $groups = [];
         foreach ($plan['values'] + array_fill_keys($plan['omit_on_create'],null) as $key=>$value) {
-            if (str_starts_with($key,'rich:')) { $groups[explode(':',$key)[1]][$key] = $value; }
+            if (str_starts_with($key,'rich:')) { $groups[self::parentHandle($key)][$key] = $value; }
         }
         return $groups;
     }

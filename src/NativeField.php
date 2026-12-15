@@ -81,9 +81,44 @@ final class NativeField
         return false;
     }
 
+    public static function categoryGroup(?\craft\base\FieldInterface $field): ?string
+    {
+        if (!$field instanceof \craft\fields\Categories || !method_exists($field,'getSelectionCondition')
+            || $field->minRelations > 1 || !is_string($field->source) || !str_starts_with($field->source,'group:')) { return null; }
+        return substr($field->source,6);
+    }
+
+    /** Resolve only published, selectable categories in the synchronized group. Never fetch the URL. */
+    public static function resolveCategory(?\craft\base\FieldInterface $field,string $uid,string $url,\craft\elements\User $actor,int $siteId): int
+    {
+        $group = \Craft::$app->getCategories()->getGroupByUid($uid);
+        if (!$group || self::categoryGroup($field) !== $uid || !self::validUrl($url)) {
+            throw new \RuntimeException('Review the category field, group and URL.');
+        }
+        $site = $field->targetSiteId ? \Craft::$app->getSites()->getSiteByUid($field->targetSiteId) : \Craft::$app->getSites()->getSiteById($siteId);
+        $base = $site ? rtrim($site->getBaseUrl(),'/').'/' : '';
+        if (!$base || !str_starts_with($url,$base)) { throw new \RuntimeException('Choose a category on the configured site.'); }
+        $user = \Craft::$app->getUser();
+        $previous = $user->getIdentity();
+        try {
+            $user->setIdentity($actor);
+            $query = \craft\elements\Category::find()->siteId($site->id);
+            \Craft::configure($query,$field->getInputSelectionCriteria());
+            $field->getSelectionCondition()?->modifyQuery($query);
+            $category = \Craft::$app->getElements()->getElementByUri(trim(substr($url,strlen($base)),'/'),$site->id);
+            if ($category instanceof \craft\elements\Category && $category->groupId == $group->id
+                && $category->getUrl() === $url && self::canView($category,$actor)
+                && (!$field->maintainHierarchy || $category->level === 1)
+                && $query->andWhere(['elements.id'=>$category->id,'elements_sites.siteId'=>$site->id])->exists()) {
+                return (int)$category->id;
+            }
+        } finally { $user->setIdentity($previous); }
+        throw new \RuntimeException('Choose an accessible category URL in the selected group without implicit ancestors.');
+    }
+
     public static function imageVolume(?\craft\base\FieldInterface $field): ?string
     {
-        if (!$field instanceof \craft\fields\Assets || $field->maxRelations !== 1 || !method_exists($field,'getSelectionCondition') || ($field->restrictLocation ?? false)
+        if (!$field instanceof \craft\fields\Assets || $field->minRelations > 1 || !method_exists($field,'getSelectionCondition') || ($field->restrictLocation ?? false)
             || ($field->restrictFiles && $field->allowedKinds && !in_array('image',$field->allowedKinds,true))
             || !is_array($field->sources) || count($field->sources) !== 1) { return null; }
         $source = array_values($field->sources)[0];
