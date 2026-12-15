@@ -116,6 +116,18 @@ final class DraftController extends Controller
         $hyperLabels = [];
         $labels = ['title'=>'Entry title'];
         foreach (\InSpace\NovaCraft\Plugin::layoutFields($entry->getFieldLayout()) as $field) {
+            if ($field instanceof \nystudio107\seomatic\fields\SeoSettings) {
+                $bundle = $entry->getFieldValue($field->handle);
+                foreach (['seoTitle'=>'SEO title','seoDescription'=>'Meta description'] as $property=>$label) {
+                    if (($bundle->metaBundleSettings->{$property.'Source'} ?? null) !== 'fromCustom'
+                        || trim((string)($bundle->metaGlobalVars->$property ?? '')) === '') { continue; }
+                    $target = 'seomatic:'.$field->handle.':'.$property;
+                    $available[$target] = false;
+                    $valueTypes[$target] = 'text';
+                    $hyperLabels[$target] = $labels[$target] = $field->name.' · '.$label.' override';
+                }
+                continue;
+            }
             if ($field instanceof \verbb\hyper\fields\HyperField) {
                 if (\InSpace\NovaCraft\HyperLink::available($entry,$field)) {
                     $handleKey = $field->handle;
@@ -123,7 +135,7 @@ final class DraftController extends Controller
                     $available['label:'.$handleKey] = true;
                     $hyperLabels[$handleKey] = $labels[$handleKey] = $field->name;
                     $hyperLabels['label:'.$handleKey] = $labels['label:'.$handleKey] = $field->name.' · Link text';
-                    $valueTypes[$handleKey] = 'url';
+                    $valueTypes[$handleKey] = \InSpace\NovaCraft\HyperLink::valueType($entry,$field);
                 }
                 continue;
             }
@@ -135,6 +147,9 @@ final class DraftController extends Controller
                 $available[$field->handle] = NativeField::optionalRelation($entry,$field);
                 $labels[$field->handle] = $field->name;
                 $valueTypes[$field->handle] = $field instanceof \craft\fields\Assets ? 'assets' : 'relation';
+                if ($groupUid = NativeField::categoryGroup($field)) {
+                    $valueTypes[$field->handle] = 'category_url:'.$groupUid;
+                }
                 if ($volumeUid = NativeField::imageVolume($field)) {
                     $valueTypes[$field->handle] = 'asset_url:'.$volumeUid;
                     $volume = Craft::$app->getVolumes()->getVolumeByUid($volumeUid);
@@ -156,10 +171,24 @@ final class DraftController extends Controller
             $capture = $needsDesign ? \InSpace\NovaCraft\DraftWriter::captureExample($entry) : null;
             $richFields = $capture['fields'] ?? ($needsDesign ? \InSpace\NovaCraft\DraftWriter::captureRichFields($entry) : []);
             $matrix = [];
+            $discoveryNotes = [];
+            $matrixFields = [];
             foreach (\InSpace\NovaCraft\Plugin::layoutFields($entry->getFieldLayout()) as $field) {
                 if (!$field instanceof \craft\fields\Matrix) { continue; }
-                $matrix = \InSpace\NovaCraft\MatrixTargets::fields($capture ?? [],layout:$entry->getFieldLayout());
-                break;
+                $matrixFields[$field->handle] = $field->name.' ('.$field->handle.')';
+            }
+            if ($matrixFields) {
+                $roots = $capture ?? \InSpace\NovaCraft\DraftWriter::matrixRoots($entry);
+                $matrix = \InSpace\NovaCraft\MatrixTargets::fields($roots,layout:$entry->getFieldLayout());
+                foreach ($matrixFields as $parent=>$name) {
+                    if (!isset($roots['fields'][$parent])) {
+                        $discoveryNotes[] = $name.': individual blocks are unavailable because Craft must duplicate this example as a whole.';
+                    } elseif (empty($roots['matrixSources'][$parent])) {
+                        $discoveryNotes[] = $name.': this example has no blocks in this field.';
+                    } elseif (!array_filter(array_keys($matrix),static fn($key)=>str_starts_with($key,'matrix:'.$parent.':') || str_starts_with($key,'label:matrix:'.$parent.':'))) {
+                        $discoveryNotes[] = $name.': no supported fields in enabled blocks.';
+                    }
+                }
             }
             $matrixTypes = [];
             foreach ($matrix as $target=>$info) {
@@ -169,9 +198,20 @@ final class DraftController extends Controller
             $rich = $richLabels = $richLinkLabels = [];
             foreach (\InSpace\NovaCraft\Plugin::layoutFields($entry->getFieldLayout()) as $field) {
                 if (!in_array($field::class,NativeField::RICH_TEXT_TYPES,true)) { continue; }
-                $html = $richFields[$field->handle]['value'] ?? '';
-                if (!isset($richFields[$field->handle])) { $valueTypes[$field->handle] = 'formatted_example'; }
-                foreach (\InSpace\NovaCraft\RichText::fields($field->handle,$html) as $target=>$item) {
+                if (!empty($richFields[$field->handle]['embedded'])) {
+                    $discoveryNotes[] = $field->name.': replacing the article keeps embedded entries after the same number of blocks. Supply enough blocks on both sides.';
+                }
+                if (!isset($richFields[$field->handle])) {
+                    $valueTypes[$field->handle] = 'formatted_example';
+                    $discoveryNotes[] = $field->name.': embedded entries prevent text replacement. Choose an example without embedded entries to map this field.';
+                }
+            }
+            $formatted = [];
+            foreach ($valueTypes as $parent=>$kind) {
+                if ($kind !== 'rich_text') { continue; }
+                $formatted[$parent] = $matrix[$parent]['sample'] ?? $richFields[$parent]['value'] ?? '';
+                $parentLabel = $matrix[$parent]['label'] ?? $labels[$parent] ?? $parent;
+                foreach (\InSpace\NovaCraft\RichText::fields($parent,$formatted[$parent]) as $target=>$item) {
                     if (isset($item['labelField'])) { $richLinkLabels[$target] = $item['labelField']; }
                     $available[$target] = true;
                     $valueTypes[$target] = $matrixTypes[$target] = in_array($item['tag'],['href','src'],true) ? 'url' : 'text';
@@ -180,21 +220,38 @@ final class DraftController extends Controller
                         'src' => ['alt'=>$item['alt'],'src'=>$item['previewSrc']],
                         default => $item['text'],
                     };
-                    $labels[$target] = $field->name.' · '.(match ($item['tag']) { 'href'=>'Link URL','src'=>'Image URL','alt'=>'Image description','run-p'=>'Paragraph text',default=>str_starts_with($item['tag'],'run-') ? strtoupper(substr($item['tag'],4)).' text' : strtoupper($item['tag']) }).' '.$item['number'];
-                    $displayLabel = in_array($item['tag'],['a','run-a'],true) ? $field->name.' · Link text '.$item['number'] : $labels[$target];
+                    $labels[$target] = $parentLabel.' · '.(match ($item['tag']) { 'href'=>'Link URL','src'=>'Image URL','alt'=>'Image description','run-p'=>'Paragraph text',default=>str_starts_with($item['tag'],'run-') ? strtoupper(substr($item['tag'],4)).' text' : strtoupper($item['tag']) }).' '.$item['number'];
+                    $displayLabel = in_array($item['tag'],['a','run-a'],true) ? $parentLabel.' · Link text '.$item['number'] : $labels[$target];
                     $richLabels[$target] = $displayLabel.' · '.mb_strimwidth($item['tag'] === 'src' ? $item['previewSrc'] : $item['text'],0,64,'…');
                 }
             }
             if (!isset($available[$handle]) && ($input['operation'] ?? '') === 'read') { $handle = array_key_first($available); }
             if (!isset($available[$handle])) { throw new \InvalidArgumentException('Choose a supported field on this entry.'); }
             $route = TemplateSync::sectionRoute($entry,$capture);
+            if ($entry->getSection()->type === 'structure' && !$sync) {
+                if (version_compare(Craft::$app->getVersion(),'5.0','<')) {
+                    $discoveryNotes[] = 'Structure delivery requires Craft 5.';
+                } elseif ($entry->getIsDraft() || $entry->getStatus() !== 'live') {
+                    $discoveryNotes[] = 'Choose a live example to establish the Structure parent.';
+                } else {
+                    try {
+                        \InSpace\NovaCraft\StructurePlacement::capture($entry);
+                        $parent = $entry->getParent();
+                        $discoveryNotes[] = $parent
+                            ? 'New entries will share this example’s parent'.($parent->canView(Craft::$app->getUser()->getIdentity()) ? ' ('.$parent->title.')' : '').'. Keep the example live.'
+                            : 'New entries will be placed at the top level. Keep the example live.';
+                    } catch (\RuntimeException $error) {
+                        $discoveryNotes[] = $error->getMessage();
+                    }
+                }
+            }
             $matrixLabels = array_map(static fn ($field)=>$field['label'],$matrix);
             $request = $sync ? ['operation'=>'project','name'=>$entry->title]+$input : $input;
             $layout = \InSpace\NovaCraft\Connection::layout($directory,$key,$scope,$handle,$request,$available,$valueTypes,$labels+$matrixLabels);
             if ($sync) {
                 $projection = $layout;
                 foreach ($projection['targets'] as $target) {
-                    if (preg_match('/^rich:([^:]+):alt:([0-9]+)$/D',$target,$match)
+                    if (preg_match('/^rich:(.+):alt:([0-9]+)$/D',$target,$match)
                         && in_array("rich:$match[1]:src:$match[2]",$projection['omissions'],true)) {
                         throw new \InvalidArgumentException('Keep the formatted image to map its description.');
                     }
@@ -222,8 +279,16 @@ final class DraftController extends Controller
                 if ($capture !== null) { $projection['example'] = $capture; }
                 foreach (array_unique(array_merge(array_values($projection['targets']),$projection['omissions'])) as $target) {
                     if (str_starts_with($target,'label:')) { $target = substr($target,6); }
-                    if (str_starts_with($target,'rich:')) { $target = explode(':',$target)[1]; }
-                    if (str_starts_with($target,'matrix:')) { $target = explode(':',$target)[1]; }
+                    if (str_starts_with($target,'rich:')) { $target = \InSpace\NovaCraft\RichText::parentHandle($target); }
+                    if (str_starts_with($target,'matrix:')) {
+                        $target = explode(':',$target)[1];
+                        if ($capture === null) {
+                            $projection['example']['nativeDuplicate'] = true;
+                            $projection['example']['fields'][$target] = $roots['fields'][$target];
+                            $projection['example']['matrixSources'] = $roots['matrixSources'];
+                        }
+                    }
+                    if (str_starts_with($target,'seomatic:')) { $target = explode(':',$target)[1]; }
                     if ($target !== 'title') {
                         $projection['instances'][$target] = NativeField::instanceId($entry,$entry->getFieldLayout()->getFieldByHandle($target));
                         if ($capture === null && isset($richFields[$target])) {
@@ -232,11 +297,19 @@ final class DraftController extends Controller
                         }
                     }
                 }
+                if ($entry->getSection()->type === 'structure') {
+                    if ($entry->getIsDraft() || $entry->getStatus() !== 'live') {
+                        throw new \RuntimeException('Choose a live Structure example to establish the parent.');
+                    }
+                    $projection['example'] ??= ['nativeDuplicate'=>true,'fields'=>[]];
+                    $projection['example']['placement'] = \InSpace\NovaCraft\StructurePlacement::capture($entry);
+                }
                 return $this->asJson(\InSpace\NovaCraft\Connection::syncLayout($directory,$key,$scope,$projection) + ['exampleCaptured'=>$capture !== null]);
             }
             if (!empty($layout['conflict']) || !empty($layout['ownerChanged'])) { return $this->asJson($layout); }
             $samples = [];
             foreach (array_keys($available) as $handle) {
+                if (str_starts_with($handle,'seomatic:')) { continue; }
                 if (isset($rich[$handle])) { $samples[$handle] = $rich[$handle]; continue; }
                 if (str_starts_with($handle,'label:')) {
                     if (isset($matrix[$handle])) {
@@ -261,8 +334,11 @@ final class DraftController extends Controller
                     continue;
                 }
                 if (in_array($valueTypes[$handle] ?? '',['rich_text','formatted_example'],true)) {
-                    $text = strip_tags($richFields[$handle]['value'] ?? '');
-                    if ($text !== '') { $samples[$handle] = ['formattedText'=>html_entity_decode($text,ENT_QUOTES|ENT_HTML5,'UTF-8')]; }
+                    if (!empty($richFields[$handle]['embedded'])) {
+                        $samples[$handle]['embeddedBlocks'] = \InSpace\NovaCraft\EmbeddedArticle::previewBlocks($formatted[$handle]);
+                    }
+                    $text = strip_tags($formatted[$handle] ?? '');
+                    if ($text !== '') { $samples[$handle]['formattedText'] = html_entity_decode($text,ENT_QUOTES|ENT_HTML5,'UTF-8'); }
                     continue;
                 }
                 if ($value instanceof \craft\fields\data\LinkData || $value instanceof \verbb\hyper\models\LinkCollection) { $value = $value->getUrl(); }
@@ -270,7 +346,7 @@ final class DraftController extends Controller
             }
             $sections = NativeField::sectionSeoSources($entry);
             $overrides = NativeField::customSeoSources($entry);
-            return $this->asJson($layout + ['previewValues'=>$samples,'customSeoSources'=>$overrides,'sectionSeoSources'=>$sections,
+            return $this->asJson($layout + ['previewValues'=>$samples,'discoveryNotes'=>$discoveryNotes,'customSeoSources'=>$overrides,'sectionSeoSources'=>$sections,
                 'initialSeoMappings'=>NativeField::initialSeoMappings($layout['seoSources'],$sections,$overrides),'imageDestinations'=>$imageDestinations,
                 'matrixLabels'=>$matrixLabels+$richLabels+$hyperLabels,'matrixTypes'=>$matrixTypes+array_intersect_key($valueTypes,$hyperLabels),'sectionPrefix'=>$route['path_prefix'] ?? null]);
         } catch (\InvalidArgumentException|\RuntimeException $error) {

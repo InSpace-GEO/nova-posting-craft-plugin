@@ -120,10 +120,21 @@ try {
         ['example'=>$captured]+$fallbackPlan,(string)$user->id);
     $snapshot = Entry::find()->id($capturedId)->siteId($site->id)->drafts(null)->status(null)->one();
     $verifyHead($snapshot,'Voorbeeldspecifieke titel',$values[$descriptionField],$values['title']);
+    $target = 'seomatic:'.$field->handle.':seoTitle';
+    $overridePlan = ['example'=>$captured,'values'=>[$target=>'Mapped SEO override']+$values]+$fallbackPlan;
+    $overrideUrl = $url.'-override';
+    $overrideId = DraftWriter::create($dir,['url'=>$overrideUrl,'url_id'=>'105','content_item_id'=>'16']+$delivery,$overridePlan,(string)$user->id);
+    $override = Entry::find()->id($overrideId)->siteId($site->id)->drafts(null)->status(null)->one();
+    $verifyHead($override,'Mapped SEO override',$values[$descriptionField],$values['title']);
+    $overridePlan['values'][$target] = 'Updated SEO override';
+    DraftWriter::create($dir,['url'=>$overrideUrl,'url_id'=>'105','content_item_id'=>'16']+$next,$overridePlan,(string)$user->id);
+    $verifyHead($override,'Updated SEO override',$values[$descriptionField],$values['title']);
+    echo "Verified explicitly mapped SEOmatic override and update.\n";
     echo "Verified a synchronized SEOmatic example after its live metadata changed.\n";
     echo "Verified how a custom SEOmatic title on a live example renders on a new native draft.\n";
     echo "Verified inherited metadata, an editorial title override, and an independently updated inherited description on the same draft.\n";
 } finally {
+    if (isset($override) && $override->slug === $slug.'-override') { Craft::$app->getElements()->deleteElement($override); }
     if (isset($snapshot) && $snapshot->slug === $slug.'-snapshot') { Craft::$app->getElements()->deleteElement($snapshot); }
     if (isset($copy) && $copy->slug === $slug.'-copy') { Craft::$app->getElements()->deleteElement($copy); }
     if (isset($sample) && $sample && $sample->slug === $slug.'-example') { Craft::$app->getElements()->deleteElement($sample); }

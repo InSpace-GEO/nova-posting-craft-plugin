@@ -79,6 +79,6 @@ final class DeliveryPlan
         return ['origin'=>$origin,'scope'=>$scope,'values'=>$values,'omit_on_create'=>$authority['omissions']]
             + ($urlFields ? ['url_fields'=>$urlFields] : []) + ($emailFields ? ['email_fields'=>$emailFields] : [])
             + ($articleFields ? ['article_fields'=>$articleFields] : [])
-            + array_intersect_key($authority,['example'=>true,'instances'=>true,'asset_volumes'=>true]);
+            + array_intersect_key($authority,['example'=>true,'instances'=>true,'asset_volumes'=>true,'category_groups'=>true]);
     }
 }

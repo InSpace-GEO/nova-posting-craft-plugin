@@ -67,7 +67,7 @@
     {% set relations = fields|filter(f => className(f) in ['craft\\fields\\Entries','craft\\fields\\Categories','craft\\fields\\Assets']) %}
     {% set editable = fields|filter(f => className(f) in ['craft\\fields\\PlainText','craft\\fields\\Email','craft\\ckeditor\\Field','craft\\redactor\\Field'] or (className(f) == 'craft\\fields\\Link' and ('url' in f.types or f.linkTypes|keys == ['email']))) %}
     {% set examples = mappingSite ? nova.exampleQuery(mappingSite.id).sectionId(section.id).typeId(entryType.id).limit(100).all() : [] %}
-    <section class="nova-editor">
+    <section class="nova-editor" data-section-type="{{ section.type == 'structure' and craft.app.version|slice(0, 1) in ['3', '4'] ? 'legacy-structure' : section.type }}">
       <header class="nova-head"><h2>{{ section.name }} · {{ entryType.name }}</h2></header>
       {% if (editable|length or relations|length or linkLabels|length or entryType.hasTitleField or fields|filter(f => className(f) in ['craft\\fields\\Matrix','verbb\\hyper\\fields\\HyperField'])|length) and examples|length %}
       <form method="post" data-nova-preview class="nova-workspace" data-rule-url="{{ cpUrl('nova') }}" data-rule-action="nova/draft/rule"
@@ -88,10 +88,11 @@
           {% if entryType.hasTitleField %}<option value="title">Entry title</option>{% endif %}
           {% for field in editable %}<option value="{{ field.handle }}" data-value-type="{{ className(field) == 'craft\\fields\\Link' ? ('url' in field.types ? 'url' : 'email') : (className(field) == 'craft\\fields\\Email' ? 'email' : 'text') }}">{{ field.name }}</option>{% endfor %}
           {% for field in linkLabels %}<option value="label:{{ field.handle }}">{{ field.name }} · Link text</option>{% endfor %}
-          {% for field in relations %}<option value="{{ field.handle }}" data-value-type="relation">{{ field.name }}</option>{% endfor %}
+          {% for field in relations %}<option value="{{ field.handle }}" data-value-type="relation">{{ field.name }}{% if fields|filter(f => f.name == field.name)|length > 1 %} · {{ field.handle }}{% endif %}</option>{% endfor %}
           </select></label>
           <div class="nova-rules">
           <fieldset data-rule-inputs disabled>
+            <p data-discovery-notes hidden></p>
             <details data-field-overview>
               <summary>Field overview</summary>
               <label>Search fields<input type="search" data-field-search autocomplete="off"></label>
@@ -131,7 +132,7 @@
   </div>
 </div>
       </form>
-      {% else %}<p class="nova-controls">This entry type needs an example entry and a plain-text field for field mapping.</p>{% endif %}
+      {% else %}<p class="nova-controls">Choose an entry type with an accessible example and supported fields.</p>{% endif %}
       <details><summary>Field inventory ({{ fields|length }})</summary><table><thead><tr><th>Field</th><th>Handle</th><th>Type</th></tr></thead><tbody>
         {% for field in fields %}<tr><td>{{ field.name }}</td><td><code>{{ field.handle }}</code></td><td>{{ field.displayName() }}</td></tr>{% endfor %}
       </tbody></table></details>

@@ -38,7 +38,18 @@ final class MatrixTargets
                 if ($nested) { $fields += self::fields(['matrixSources'=>$nested,'fields'=>$block['fields']],$prefix,$name,$type->getFieldLayout()); }
                 foreach ($block['fields'] as $child=>$saved) {
                     $field = $type->getFieldLayout()->getFieldByHandle($child);
-                    if ($field && in_array($saved['type'],[PlainText::class,\craft\fields\Email::class,\craft\fields\Link::class],true)
+                    if ($field instanceof \verbb\hyper\fields\HyperField && $field::class === $saved['type']
+                        && $field->uid === $saved['uid'] && $field->layoutElement->uid === $saved['instance']
+                        && !$field->multipleLinks && count($saved['value'] ?? []) === 1
+                        && in_array($saved['value'][0]['type'] ?? null,[\verbb\hyper\links\Url::class,\verbb\hyper\links\Email::class],true) && empty($saved['value'][0]['urlSuffix'])) {
+                        $link = $saved['value'][0];
+                        $email = $link['type'] === \verbb\hyper\links\Email::class;
+                        $fields[$prefix.$child] = ['label'=>$name.$field->name,'sample'=>$link['linkValue'],
+                            'type'=>$email ? 'email' : 'url','optional'=>!$field->layoutElement->required && !$field->minLinks,'hyper'=>true];
+                        $fields['label:'.$prefix.$child] = ['label'=>$name.$field->name.' · Link text','optional'=>true,'hyper'=>true,
+                            'sample'=>['url'=>($email ? 'mailto:' : '').$link['linkValue'],'text'=>$link['linkText'] ?? $link['linkValue']]];
+                    }
+                    if ($field && in_array($saved['type'],[...NativeField::RICH_TEXT_TYPES,PlainText::class,\craft\fields\Email::class,\craft\fields\Link::class],true)
                         && $field::class === $saved['type'] && $field->uid === $saved['uid'] && $field->layoutElement->uid === $saved['instance']) {
                         $typeName = NativeField::valueType($field);
                         $sample = $saved['value'];
@@ -60,6 +71,16 @@ final class MatrixTargets
         return $fields;
     }
 
+    public static function capturedField(array $capture,string $handle): array
+    {
+        if (!str_starts_with($handle,'matrix:')) { return $capture['fields'][$handle] ?? []; }
+        $fields = $capture['fields'];
+        foreach (self::path($capture,$handle) as [$parent,,$index]) {
+            $fields = $fields[$parent]['value'][$index]['fields'];
+        }
+        return $fields[substr($handle,strrpos($handle,':')+1)] ?? [];
+    }
+
     public static function applyToExample(array &$plan): array
     {
         $changes = $plan['values'] + array_fill_keys($plan['omit_on_create'],null);
@@ -73,6 +94,7 @@ final class MatrixTargets
             }
             $suppliedType = in_array($handle,$plan['email_fields'] ?? [],true) ? 'email' : 'text';
             if (in_array($handle,$plan['url_fields'] ?? [],true)) { $suppliedType = 'url'; }
+            if (in_array($handle,$plan['article_fields'] ?? [],true) || isset($plan['rich_verification'][$handle])) { $suppliedType = 'rich_text'; }
             if ($value !== null && ($allowed[$handle]['type'] ?? 'text') !== $suppliedType) {
                 throw new RuntimeException('The synchronized Matrix field type changed. Review the layout and sync again.');
             }
@@ -87,7 +109,12 @@ final class MatrixTargets
                 if (trim((string)$value) === '') { throw new RuntimeException('A Matrix entry title is required.'); }
                 $block['title'] = $value;
             } else {
-                if ($isLabel) {
+                if (!empty($allowed[$handle]['hyper'])) {
+                    $links = $block['fields'][$child]['value'];
+                    if (!$isLabel && $value === null) { $links = []; }
+                    elseif ($links) { $links[0][$isLabel ? 'linkText' : 'linkValue'] = $value; }
+                    $value = $links;
+                } elseif ($isLabel) {
                     $field = Craft::$app->getEntries()->getEntryType($block['typeUid'])->getFieldLayout()->getFieldByHandle($child);
                     $value = NativeField::labelAttributes($field,$block['fields'][$child]['value'],$value,null);
                 } elseif ($value !== null && $suppliedType === 'url') {
