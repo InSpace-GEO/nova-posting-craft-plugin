@@ -19,6 +19,17 @@ if (!$field->getLinkTypeByHandle($field->defaultLinkType)) {
     $field->setLinkTypes([['type'=>\verbb\hyper\links\Url::class,'handle'=>$field->defaultLinkType,'label'=>'URL','enabled'=>true]]);
     if (!$fields->saveField($field)) { throw new RuntimeException(json_encode($field->getErrors())); }
 }
+$email = $fields->getFieldByHandle('sampleEmail');
+if (!$email) {
+    $email = new HyperField(['name'=>'Email','handle'=>'sampleEmail','defaultLinkType'=>'sampleEmail']);
+    $email->setLinkTypes([['type'=>\verbb\hyper\links\Email::class,'handle'=>'sampleEmail','label'=>'Email','enabled'=>true]]);
+    if (!$fields->saveField($email)) { throw new RuntimeException(json_encode($email->getErrors())); }
+}
+if (!$fields->getFieldByHandle('sampleInternal')) {
+    $internal = new HyperField(['name'=>'Internal','handle'=>'sampleInternal','defaultLinkType'=>'sampleInternal']);
+    $internal->setLinkTypes([['type'=>\verbb\hyper\links\Entry::class,'handle'=>'sampleInternal','label'=>'Entry','enabled'=>true]]);
+    if (!$fields->saveField($internal)) { throw new RuntimeException(json_encode($internal->getErrors())); }
+}
 $entries = $app->getEntries();
 $type = $entries->getEntryTypeByHandle('demoHyperArticle');
 if (!$type) {

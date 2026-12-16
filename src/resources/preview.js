@@ -182,7 +182,10 @@ function setupWizard(shell) {
     const title = document.createElement('strong');
     title.textContent = name;
     const description = document.createElement('span');
-    description.textContent = form ? 'Static template · Choose an example →' : editor.querySelector('.nova-controls')?.textContent;
+    description.textContent = !form ? editor.querySelector('.nova-controls')?.textContent :
+      editor.dataset.sectionType === 'channel' ? 'Channel · Choose an example →' :
+      editor.dataset.sectionType === 'structure' ? 'Structure · New entries share the example’s parent' :
+      editor.dataset.sectionType === 'legacy-structure' ? 'Preview only · Structures require Craft 5' : 'Preview only · Single entry';
     choice.append(title, description);
     choice.disabled = !form;
     choice.addEventListener('click', () => {
@@ -382,6 +385,9 @@ function setupRules(form) {
   function showMatrixFields(labels) {
     const previous = field.value;
     field.querySelectorAll('[data-matrix-field]').forEach(option => option.remove());
+    const notice = form.querySelector('[data-discovery-notes]');
+    notice.textContent = (model.discoveryNotes || []).join(' ');
+    notice.hidden = !notice.textContent;
     for (const [handle,label] of Object.entries(labels || {})) {
       const option = new Option(label,handle);
       option.dataset.matrixField = '';
@@ -404,7 +410,7 @@ function setupRules(form) {
     const imageNote = form.querySelector('[data-image-destination]');
     if (imageNote) {
       imageNote.hidden = !imageDestination || current.purpose !== 'image_url';
-      imageNote.textContent = imageNote.hidden ? '' : `Use the original URL of an image the posting user can select in “${imageDestination.volume}” on “${imageDestination.site}”. Import new images into that volume before delivery.`;
+      imageNote.textContent = imageNote.hidden ? '' : `Replace the selection with one image. Use the original URL of an image the posting user can select in “${imageDestination.volume}” on “${imageDestination.site}”. Import new images into that volume before delivery.`;
     }
     const mapped = !['unmapped','omit'].includes(current.purpose);
     required.closest('label').hidden = !mapped;
@@ -468,7 +474,7 @@ function setupRules(form) {
     }
     for (const source of model.customSeoSources || []) {
       const note = document.createElement('p');
-      note.textContent = `This example uses a custom ${source.property} in “${source.field}”. Craft copies that override to new drafts. To use the mapped value, choose an example that inherits its ${source.property}.`;
+      note.textContent = `This example uses a custom ${source.property} in “${source.field}”. Craft copies that override to new drafts. Select the override below to replace it with a required NOVA value.`;
       seo.append(note);
     }
     const available = [];
@@ -627,11 +633,12 @@ function setupRules(form) {
       const next = {templateInstructions:result.templateInstructions || '', savedInstructions:result.templateInstructions || '', differentExample:result.differentExample, revision:result.revision, purposes:result.purposes, seoSources:Object.assign(Object.create(null),result.seoSources), requiredFields:result.requiredFields || [], fields:result.fields, previewValues:result.previewValues, changes:Object.create(null), repairs:Object.create(null)};
       if (!result.revision) {
         for (const [handle,source] of Object.entries(result.initialSeoMappings ?? next.seoSources)) {
-          if (Object.hasOwn(result.purposes[handle] || {},source)) next.changes[handle] = {purpose:source, instructions:''};
+          if (!handle.startsWith('seomatic:') && Object.hasOwn(result.purposes[handle] || {},source)) next.changes[handle] = {purpose:source, instructions:''};
         }
       }
       if (seq !== ticket && operation === 'read') return;
       next.matrixLabels = result.matrixLabels;
+      next.discoveryNotes = result.discoveryNotes;
       next.customSeoSources = result.customSeoSources;
       next.imageDestinations = result.imageDestinations;
       next.sectionSeoSources = result.sectionSeoSources;
@@ -689,6 +696,11 @@ function setupRules(form) {
   });
   save.onclick = () => load('saveLayout');
   const sync = form.querySelector('[data-sync-layout]');
+  const sectionType = form.closest('[data-section-type]')?.dataset.sectionType;
+  if (sectionType && !['channel','structure'].includes(sectionType)) {
+    sync.disabled = true;
+    sync.textContent = sectionType === 'legacy-structure' ? 'Structures require Craft 5' : 'Publishing requires a channel or structure';
+  }
   async function synchronize(prefix) {
     if (!model?.revision || model.differentExample || model.conflict || model.busy || model.edited || Object.keys(model.changes).length || Object.keys(model.repairs).length) {
       status.textContent = 'Save this layout before synchronizing it.';
@@ -980,7 +992,18 @@ function setup(form) {
     const urls = new Map();
     const relations = new Map();
     const assets = new Map();
-    const relationKey = (href,title) => JSON.stringify([href,normalize(title)]);
+    // Craft propagates the current private preview token to internal links.
+    // Strip only that token for comparison, never change the link itself.
+    const previewUrl = new URL(region.ownerDocument.URL);
+    const token = previewUrl.searchParams.get('token');
+    const comparable = href => {
+      if (!token) return href;
+      const url = new URL(href,previewUrl);
+      if (url.origin !== previewUrl.origin || url.searchParams.getAll('token').length !== 1 || url.searchParams.get('token') !== token) return href;
+      url.searchParams.delete('token');
+      return url.href;
+    };
+    const relationKey = (href,title) => JSON.stringify([comparable(href),normalize(title)]);
     const linkFields = new Set([...field.options].filter(option => option.dataset.valueType === 'url').map(option => option.value));
     const emailFields = new Set([...field.options].filter(option => option.dataset.valueType === 'email').map(option => option.value));
     const richIndex = new Map();
@@ -988,11 +1011,27 @@ function setup(form) {
     for (const [handle, value] of Object.entries(values)) {
       if (typeof value?.formattedText === 'string') {
         const text = normalize(value.formattedText);
+        if (value.embeddedBlocks?.length && !marked.has(handle)) {
+          const nodes = [...region.querySelectorAll('h1,h2,h3,h4,h5,h6,p,ul,ol,blockquote')].filter(node =>
+            !node.closest('[data-nova-field],nav,footer,[hidden],[aria-hidden="true"]') && node.getClientRects().length);
+          const selected = [];
+          for (const block of value.embeddedBlocks) {
+            const matches = nodes.filter(node=>node.localName === block.tag && normalize(node.textContent) === normalize(block.text));
+            if (matches.length !== 1 || (selected.length && !(selected.at(-1).compareDocumentPosition(matches[0]) & 4))) break;
+            selected.push(matches[0]);
+          }
+          if (selected.length === value.embeddedBlocks.length) {
+            byHandle.set(handle,selected);
+            marked.add(handle);
+          }
+          continue;
+        }
         articles.set(text,articles.has(text) ? null : handle);
         continue;
       }
       if (handle.startsWith('rich:')) {
-        const [,parent,kind] = handle.split(':');
+        const parts = handle.split(':');
+        const parent = parts.slice(1,-2).join(':'), kind = parts.at(-2);
         if (kind === 'alt' || kind === 'src') {
           if (!richIndex.has('img')) {
             const index = new Map();
@@ -1036,7 +1075,7 @@ function setup(form) {
                 index.get(key).push(span);
               }
             } else if (kind === 'href' || !node.childElementCount) {
-              const key = kind === 'href' ? node.href : normalize(node.textContent);
+              const key = kind === 'href' ? comparable(node.href) : normalize(node.textContent);
               if (!index.has(key)) index.set(key,[]);
               index.get(key).push(node);
             }
@@ -1074,7 +1113,7 @@ function setup(form) {
         catch { continue; }
         const links = [...region.querySelectorAll('a[href]')].filter(node => {
           const marker = node.closest('[data-nova-field]');
-          return (!marker || marker.dataset.novaField === parent) && node.href === href &&
+          return (!marker || marker.dataset.novaField === parent) && comparable(node.href) === href &&
             !node.closest('nav,footer,[hidden],[aria-hidden="true"]') && node.getClientRects().length &&
             normalize(node.textContent) === normalize(value.text);
         });
@@ -1096,6 +1135,77 @@ function setup(form) {
       const text = normalize(value);
       owners.set(text, owners.has(text) ? null : handle);
     }
+    // CKEditor paragraphs can be rendered as headings or plain text by the theme.
+    // A Matrix section name may repeat its child column's formatted heading.
+    // Prefer the editable child only for that ancestor relationship and a unique heading.
+    const columnHeadings = new Set();
+    const flat = new Map();
+    if (articles.size) {
+      for (const node of region.querySelectorAll('h1,h2,h3,h4,h5,h6,div')) {
+        if (node.childElementCount || node.closest('[data-nova-field],nav,footer,[hidden],[aria-hidden="true"]') ||
+            (node.checkVisibility ? !node.checkVisibility({visibilityProperty:true}) : !node.getClientRects().length)) continue;
+        const key = normalize(node.textContent);
+        const parent = articles.get(key);
+        if (!key || !parent) continue;
+        if (owners.has(key)) {
+          const owner = owners.get(key);
+          if (!/^h[1-6]$/.test(node.localName) || !owner?.startsWith('matrix:') ||
+              !owner.endsWith(':title') || !parent.startsWith(owner.slice(0,-5)) ||
+              parent.split(':').length <= owner.split(':').length || marked.has(owner)) continue;
+        }
+        flat.set(key,flat.has(key) ? null : node);
+      }
+      for (const [key,node] of flat) {
+        const parent = articles.get(key);
+        const child = 'rich:'+parent+':p:1';
+        if (!node || marked.has(parent) || byHandle.has(child) || normalize(values[child] || '') !== key) continue;
+        if (owners.has(key)) columnHeadings.add(node);
+        byHandle.set(parent,[node]);
+        byHandle.set(child,[node]);
+      }
+    }
+    // Some themes flatten a sequence of plain paragraphs into one block with line breaks.
+    // Require the entire ordered sequence, never a substring or a single repeated line.
+    if (articles.size && region.querySelector('br')) {
+      const groups = new Map();
+      for (const [key,value] of Object.entries(values)) {
+        const match = /^rich:(.+):p:(\d+)$/.exec(key);
+        if (!match || typeof value !== 'string') continue;
+        if (!groups.has(match[1])) groups.set(match[1],[]);
+        groups.get(match[1]).push({key,number:Number(match[2]),text:normalize(value)});
+      }
+      const candidates = new Map();
+      for (const node of new Set([...region.querySelectorAll('br')].map(br=>br.parentElement))) {
+        if (!['div','p'].includes(node.localName) || node.closest('nav,footer,[hidden],[aria-hidden="true"],[data-nova-field]') ||
+            (node.checkVisibility ? !node.checkVisibility({visibilityProperty:true}) : !node.getClientRects().length)) continue;
+        const lines = [...node.childNodes].filter(child=>child.nodeType !== 3 || normalize(child.textContent));
+        if (lines.length < 3 || lines.length % 2 !== 1 || !lines.every((child,i)=>i%2 ? child.localName === 'br' :
+            child.nodeType === 3 || child.hasAttribute?.('data-nova-preview-paragraph'))) continue;
+        const key = JSON.stringify(lines.filter((_,i)=>!(i%2)).map(child=>normalize(child.textContent)));
+        candidates.set(key,candidates.has(key) ? null : {node,lines});
+      }
+      for (const [parent,parts] of groups) {
+        parts.sort((a,b)=>a.number-b.number);
+        if (marked.has(parent) || parts.some(part=>byHandle.has(part.key)) ||
+            articles.get(normalize(values[parent]?.formattedText || '')) !== parent) continue;
+        const candidate = candidates.get(JSON.stringify(parts.map(part=>part.text)));
+        if (!candidate) continue;
+        const whole = normalize(values[parent].formattedText);
+        if (!['',' '].some(separator=>parts.map(part=>part.text).join(separator) === whole)) continue;
+        byHandle.set(parent,[candidate.node]);
+        parts.forEach(({key},i)=>{
+          let line = candidate.lines[i*2];
+          if (line.nodeType === 3) {
+            const span = region.ownerDocument.createElement('span');
+            span.dataset.novaPreviewParagraph = '';
+            line.replaceWith(span);
+            span.append(line);
+            line = span;
+          }
+          byHandle.set(key,[line]);
+        });
+      }
+    }
     if (articles.size) {
       const matches = new Map();
       for (const node of region.querySelectorAll('article,section,div,p')) {
@@ -1106,11 +1216,12 @@ function setup(form) {
         if (!matches.has(handle) || other?.contains(node)) matches.set(handle,node);
         else matches.set(handle,null);
       }
-      for (const [handle,node] of matches) if (node) byHandle.set(handle,[node]);
+      for (const [handle,node] of matches) if (node && !byHandle.has(handle)) byHandle.set(handle,[node]);
     }
     for (const node of region.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,dt,dd,blockquote,figcaption,summary')) {
       if (node.closest('[data-nova-field],nav,footer,[hidden],[aria-hidden="true"]') ||
           node.querySelector('[data-nova-field],p,li,blockquote') || (node.checkVisibility ? !node.checkVisibility({visibilityProperty:true}) : !node.getClientRects().length)) continue;
+      if (columnHeadings.has(node)) continue;
       const handle = owners.get(normalize(node.textContent));
       if (!handle || marked.has(handle)) continue;
       if (emailFields.has(handle) && [...node.querySelectorAll('a[href]')].some(link => urls.get(link.href) === handle)) continue;
@@ -1122,7 +1233,7 @@ function setup(form) {
       if (node.closest('[data-nova-field],nav,footer,[hidden],[aria-hidden="true"]') || !node.getClientRects().length) continue;
       const key = relationKey(node.href,node.textContent);
       if (relations.get(key)) relationLinks.set(key,relationLinks.has(key) ? null : node);
-      const handle = urls.get(node.href);
+      const handle = urls.get(comparable(node.href));
       if (!handle || marked.has(handle)) continue;
       if (!byHandle.has(handle)) byHandle.set(handle, []);
       byHandle.get(handle).push(node);
@@ -1208,6 +1319,7 @@ function setup(form) {
       const style = region.ownerDocument.createElement('style');
       style.dataset.novaPreviewStyles = '';
       style.textContent = `
+        [data-nova-preview-reveal] { opacity:1!important; transition:none!important }
         [data-nova-preview-mark] { cursor:crosshair!important; outline-offset:2px!important }
         [data-nova-preview-mark="unmapped"] { outline:1px dashed #8511d9!important }
         [data-nova-preview-mark="mapped"] { outline:2px solid #2e9e50!important }
@@ -1219,8 +1331,22 @@ function setup(form) {
     }
     for (const node of matches || []) marked.set(node,'selected');
     form.querySelector('[data-preview-mixed]').hidden = ![...marked.values()].includes('mixed');
+    // Sandboxed previews cannot run the theme's entrance scripts. Reveal only
+    // matched content and its transparent wrappers, never hidden UI or slides.
+    const revealed = new Set();
+    for (const [node,state] of marked) {
+      if (node.closest?.('[hidden],[aria-hidden="true"],[inert],dialog,nav,[role="dialog"],[aria-roledescription="slide"]')) continue;
+      const view = node.ownerDocument?.defaultView;
+      for (let el=node; view?.getComputedStyle && el && el !== region; el=el.parentElement) {
+        if (view.getComputedStyle(el).opacity === '0') revealed.add(el);
+      }
+    }
+    for (const el of revealed) el.dataset.novaPreviewReveal = '';
     for (const [node,state] of marked) node.dataset.novaPreviewMark = state;
-    restore = () => { for (const node of marked.keys()) delete node.dataset.novaPreviewMark; };
+    restore = () => {
+      for (const node of marked.keys()) delete node.dataset.novaPreviewMark;
+      for (const el of revealed) delete el.dataset.novaPreviewReveal;
+    };
     if (region && !region.dataset.novaBound) {
       region.dataset.novaBound = 'true';
       region.addEventListener('click', event => {
@@ -1237,9 +1363,9 @@ function setup(form) {
         const alternatives = rich.length ? [...rich,...parents] : inventory.filter(([handle,nodes]) =>
           nodes.some(node => marker ? node === marker : node.contains(event.target)));
         showChoices(alternatives.map(([handle]) => handle));
-        if (rich.length > 1 && rich.some(([handle])=>/^rich:[^:]+:(href|src):/.test(handle))) {
+        if (rich.length > 1 && rich.some(([handle])=>/^rich:.+:(href|src):/.test(handle))) {
           const index = rich.findIndex(([handle])=>handle === field.value);
-          const initial = rich.find(([handle])=>/^rich:[^:]+:alt:/.test(handle));
+          const initial = rich.find(([handle])=>/^rich:.+:alt:/.test(handle));
           const chosen = index < 0 && initial ? initial : rich[(index+1) % rich.length];
           rich.splice(0,rich.length,chosen);
         }
@@ -1250,7 +1376,7 @@ function setup(form) {
           if (destination) candidates.splice(candidates.indexOf(field.value === destination[0] ? destination : label),1);
         }
         if (!candidates.length) {
-          status.textContent = 'This part of the template has no unique entry field. Choose a destination from the field list.';
+          status.textContent = 'No unique field matched. This content may be shared or generated by the template. Check the field list for editable fields.';
           return;
         }
         const handle = candidates[0][0];

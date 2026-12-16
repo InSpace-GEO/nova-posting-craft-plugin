@@ -61,6 +61,9 @@ final class DraftDelivery
                     $plan['omit_on_create'] = array_diff($plan['omit_on_create'],array_keys($changes));
                     if (isset($verifiedRich[$parent])) { $plan['values'][$parent] = $verifiedRich[$parent]; }
                 }
+                foreach ($plan['article_fields'] ?? [] as $handle) {
+                    if (isset($verifiedRich[$handle])) { $plan['values'][$handle] = $verifiedRich[$handle]; }
+                }
                 if (DraftWriter::mappedValues($draft,$plan) !== $plan['values']) { throw new RuntimeException('Cannot verify the saved mapped fields.'); }
                 foreach ($updated ? [] : $plan['omit_on_create'] as $handle) {
                     $value = DraftWriter::fieldValue($draft,$handle,$plan);

@@ -12,7 +12,7 @@ final class LayoutRules
     {
         $roles = self::textPurposes($handle,$type,$optional,$valueType);
         if ($valueType !== 'text') { return $roles; }
-        if (preg_match('/^rich:[^:]+:(?:run-)?h[1-6]:[0-9]+$/D',$handle)) {
+        if (preg_match('/^rich:.+:(?:run-)?h[1-6]:[0-9]+$/D',$handle)) {
             return array_diff_key($roles,array_flip(['intro','content','faq_answer','banner','top_content','bottom_content']));
         }
         $key = strtolower(str_replace('_','',$handle));
@@ -30,18 +30,26 @@ final class LayoutRules
 
     private static function textPurposes(string $handle, string $type, bool $optional = true, string $valueType = 'text'): array
     {
-        if ($valueType === 'url' && preg_match('/^rich:[^:]+:src:[0-9]+$/D',$handle)) {
+        if (str_starts_with($handle,'seomatic:')) {
+            return ['unmapped'=>'Keep existing SEO override'] + (str_ends_with($handle,':seoTitle')
+                ? ['title'=>'SEO title (NOVA title)'] : ['meta_description'=>'Meta description']);
+        }
+        if ($valueType === 'url' && preg_match('/^rich:.+:src:[0-9]+$/D',$handle)) {
             return ['unmapped'=>'Keep existing image','omit'=>'Remove the image from new entries','image_url'=>'Image URL','custom'=>'Custom purpose'];
         }
         if ($valueType === 'url' && str_starts_with($handle,'rich:')) {
             return ['unmapped'=>'Keep existing destination','omit'=>'Remove the destination from new entries','link_url'=>'Link URL','custom'=>'Custom purpose'];
         }
-        if (preg_match('/^rich:[^:]+:alt:[0-9]+$/D',$handle)) {
+        if (preg_match('/^rich:.+:alt:[0-9]+$/D',$handle)) {
             return ['unmapped'=>'Keep existing description','omit'=>'Leave the image description empty on new entries','image_alt'=>'Image description','custom'=>'Custom purpose'];
         }
         if (in_array($valueType,['rich_text','formatted_example'],true)) {
             return ['unmapped'=>'Keep formatted content'] + ($optional ? ['omit'=>'Omit formatted content from new entries'] : [])
-                + ($valueType === 'rich_text' ? ['content'=>'Complete formatted article'] : []);
+                + ($valueType === 'rich_text' ? ['content'=>'Complete formatted article','intro'=>'Introduction','custom'=>'Custom purpose'] : []);
+        }
+        if (str_starts_with($valueType,'category_url:')) {
+            return ['unmapped'=>'Keep selected categories'] + ($optional ? ['omit'=>'Omit categories from new pages'] : [])
+                + ['category_url'=>'Replace selection with one existing category by URL'];
         }
         if (str_starts_with($valueType,'asset_url:')) {
             return ['unmapped'=>'Keep selected asset'] + ($optional ? ['omit'=>'Omit this image from new pages'] : [])
@@ -85,7 +93,7 @@ final class LayoutRules
         if (!$layout['revision'] || trim($name) === '' || mb_strlen($name) > 200) {
             throw new InvalidArgumentException('Choose a saved layout and a template name.');
         }
-        $destinations = $hints = $targets = $omissions = $volumes = [];
+        $destinations = $hints = $targets = $omissions = $volumes = $groups = [];
         $rules = $layout['fields'];
         ksort($rules, SORT_STRING);
         foreach ($rules as $handle => $rule) {
@@ -112,6 +120,10 @@ final class LayoutRules
                 $volumes[$handle] = substr($valueType,strlen('asset_url:'));
                 $valueType = 'url';
             }
+            if (str_starts_with($valueType,'category_url:')) {
+                $groups[$handle] = substr($valueType,strlen('category_url:'));
+                $valueType = 'url';
+            }
             $destinations[] = ['id'=>$id, 'label'=>mb_substr($labels[$handle] ?? $handle,0,200), 'purpose'=>$rule['label'] ?? $roles[$purpose],
                 'value_type'=>$valueType, 'required'=>(!$available[$handle] || ($rule['required'] ?? false)), 'instructions'=>$rule['instructions']];
             if (in_array($purpose, ['title','h1','meta_description','content','top_content','bottom_content','image_alt','image_url'], true)) {
@@ -127,7 +139,7 @@ final class LayoutRules
         if (strlen(json_encode($template, JSON_THROW_ON_ERROR)) > 262144) {
             throw new InvalidArgumentException('This layout exceeds the posting-service template size limit.');
         }
-        return ['revision'=>$layout['revision'], 'template'=>$template, 'targets'=>$targets, 'omissions'=>$omissions] + ($volumes ? ['asset_volumes'=>$volumes] : []);
+        return ['revision'=>$layout['revision'], 'template'=>$template, 'targets'=>$targets, 'omissions'=>$omissions] + ($groups ? ['category_groups'=>$groups] : []) + ($volumes ? ['asset_volumes'=>$volumes] : []);
     }
 
     /** A scope is a native design and locale/store binding supplied by the CMS. */
@@ -235,7 +247,7 @@ final class LayoutRules
                     $next[$handle] = $rule;
                 }
                 foreach ($next as $handle=>$rule) {
-                    if (str_starts_with($handle,'rich:') && isset($next[explode(':',$handle)[1]])) {
+                    if (str_starts_with($handle,'rich:') && isset($next[RichText::parentHandle($handle)])) {
                         throw new InvalidArgumentException('Choose the whole formatted field or its individual elements.');
                     }
                 }
@@ -270,6 +282,10 @@ final class LayoutRules
             // An installation may give its SEO fields custom handles and localized display names.
             $seoSources = [];
             foreach ($available as $handle => $optional) {
+                if (str_starts_with($handle,'seomatic:')) {
+                    $seoSources[$handle] = str_ends_with($handle,':seoTitle') ? 'title' : 'meta_description';
+                    continue;
+                }
                 if (($valueTypes[$handle] ?? 'text') !== 'text' || $handle === 'title' || str_contains($handle, ':')) { continue; }
                 foreach ([$handle, $labels[$handle] ?? ''] as $name) {
                     $source = match (strtolower(preg_replace('/[ _-]+/', '', trim($name)))) {

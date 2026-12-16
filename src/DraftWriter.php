@@ -75,8 +75,10 @@ final class DraftWriter
 
     private static function requireWritableDesign(Entry $entry): void
     {
-        if ($entry->getSection()->type !== Section::TYPE_CHANNEL || !self::writesToSingleSite($entry)) {
-            throw new RuntimeException('The layout requires a channel that writes to the selected Craft site only.');
+        $type = $entry->getSection()->type;
+        $structure = $type === Section::TYPE_STRUCTURE && version_compare(Craft::$app->getVersion(),'5.0','>=');
+        if ((!$structure && $type !== Section::TYPE_CHANNEL) || !self::writesToSingleSite($entry)) {
+            throw new RuntimeException('The layout requires a channel or Craft 5 structure that writes to the selected Craft site only.');
         }
     }
 
@@ -111,9 +113,10 @@ final class DraftWriter
         foreach (Plugin::layoutFields($entry->getFieldLayout()) as $field) {
             if (!in_array($field::class,NativeField::RICH_TEXT_TYPES,true)) { continue; }
             $html = self::captureHtml($entry,$field);
-            if (preg_match('/<craft-entry\b/i', (string)$html)) { continue; }
+            $embedded = preg_match('/<craft-entry\b/i',(string)$html);
+            if ($embedded && (!$field instanceof \craft\ckeditor\Field || !EmbeddedArticle::owned($entry,$field->handle,$html))) { continue; }
             $fields[$field->handle] = ['uid'=>$field->uid, 'instance'=>NativeField::instanceId($entry,$field),
-                'type'=>$field::class, 'value'=>$html];
+                'type'=>$field::class, 'value'=>$html] + ($embedded ? ['embedded'=>true] : []);
         }
         return $fields;
     }
@@ -129,10 +132,27 @@ final class DraftWriter
         return $withoutNewRefs === $raw ? $serialized : $raw;
     }
 
-    private static function captureFields(Entry $entry,?array &$sources = null): ?array
+    /** Capture each Matrix root independently when other fields require native duplication. */
+    public static function matrixRoots(Entry $entry): array
+    {
+        $capture = ['fields'=>[],'matrixSources'=>[]];
+        foreach (Plugin::layoutFields($entry->getFieldLayout()) as $field) {
+            if (!$field instanceof \craft\fields\Matrix) { continue; }
+            $sources = [];
+            $fields = self::captureFields($entry,$sources,$field->handle);
+            if ($fields !== null) {
+                $capture['fields'] += $fields;
+                $capture['matrixSources'] = array_replace_recursive($capture['matrixSources'],$sources);
+            }
+        }
+        return $capture;
+    }
+
+    private static function captureFields(Entry $entry,?array &$sources = null,?string $only = null): ?array
     {
         $fields = [];
         foreach (Plugin::layoutFields($entry->getFieldLayout()) as $field) {
+            if ($only !== null && $field->handle !== $only) { continue; }
             if ($field::class === \craft\fields\Matrix::class) {
                 if (!method_exists(Entry::find(), 'owner')) { return null; }
                 $blocks = [];
@@ -155,6 +175,15 @@ final class DraftWriter
                 $value = self::captureHtml($entry,$field);
                 // Embedded entries need Craft's native ownership and duplication handling.
                 if ($value && preg_match('/<craft-entry\b/i',$value)) { return null; }
+            } elseif ($field instanceof \verbb\hyper\fields\HyperField && $entry->fieldId) {
+                $links = $entry->getFieldValue($field->handle);
+                // An existing Hyper entry reference can travel with the block.
+                // MatrixTargets only offers editable destinations for URLs and email.
+                if ($links?->first() && !HyperLink::available($entry,$field)
+                    && !(!$field->multipleLinks && count($links->getLinks()) === 1 && $links->first() instanceof \verbb\hyper\links\Entry)) {
+                    return null;
+                }
+                $value = $field->serializeValue($links,$entry);
             } elseif ($field::class === \nystudio107\seomatic\fields\SeoSettings::class) {
                 // Keep the native per-entry settings alongside the other fields of the selected design.
                 $value = $field->serializeValue($entry->getFieldValue($field->handle),$entry);
@@ -462,33 +491,38 @@ final class DraftWriter
         [$siteId,$sectionId,$typeId,$exampleId] = $plan['scope'];
         $liveDesignFields = !empty($plan['example']['nativeDuplicate']) ? $plan['example']['fields'] : [];
         $rich = RichText::groups($plan);
+        $embedded = [];
         $articleHashes = [];
         $initialArticleHashes = [];
         foreach ($plan['article_fields'] ?? [] as $handle) {
-            if (!in_array($plan['example']['fields'][$handle]['type'] ?? '',NativeField::RICH_TEXT_TYPES,true) || isset($rich[$handle])) {
+            if (!in_array(MatrixTargets::capturedField($plan['example'] ?? [],$handle)['type'] ?? '',NativeField::RICH_TEXT_TYPES,true) || isset($rich[$handle])) {
                 throw new RuntimeException('The complete article requires its own captured CKEditor field.');
+            }
+            if (!empty($liveDesignFields[$handle]['embedded'])) {
+                $embedded[$handle] = $liveDesignFields[$handle]['value'];
             }
             if (array_key_exists($handle,$plan['values'])) {
                 $articleHashes[$handle] = hash('sha256',$plan['values'][$handle]);
             } else {
                 // An optional body can be supplied later if the copied example is still intact.
-                $initialArticleHashes[$handle] = hash('sha256',(string)$plan['example']['fields'][$handle]['value']);
+                $initialArticleHashes[$handle] = hash('sha256',(string)MatrixTargets::capturedField($plan['example'],$handle)['value']);
             }
         }
         $original = [];
         foreach ($rich as $parent=>$changes) {
-            $saved = $plan['example']['fields'][$parent] ?? [];
+            $saved = MatrixTargets::capturedField($plan['example'] ?? [],$parent);
             if (!in_array($saved['type'] ?? null,NativeField::RICH_TEXT_TYPES,true) || isset($plan['values'][$parent]) || in_array($parent,$plan['omit_on_create'],true)) {
                 throw new RuntimeException('The formatted field needs its own captured design without a whole-field rule.');
             }
             $html = $saved['value'];
             $original[$parent] = RichText::fields($parent,$html);
             $plan['values'][$parent] = RichText::replace($parent,$html,$changes,$original[$parent],null);
-            $plan['example']['fields'][$parent]['value'] = $plan['values'][$parent];
+            if (!str_starts_with($parent,'matrix:')) { $plan['example']['fields'][$parent]['value'] = $plan['values'][$parent]; }
             $plan['values'] = array_diff_key($plan['values'],$changes);
             $plan['omit_on_create'] = array_diff($plan['omit_on_create'],array_keys($changes));
             $verifiedRich[$parent] = $plan['values'][$parent];
         }
+        $plan['rich_verification'] = $verifiedRich;
         $matrix = MatrixTargets::applyToExample($plan);
         $captured = isset($plan['example']) && empty($plan['example']['nativeDuplicate']);
         $example = $captured ? self::restoreExample($plan['example'],$siteId,$sectionId,$typeId)
@@ -523,10 +557,25 @@ final class DraftWriter
         }
         $uri = substr($url,strlen($base));
         $attributes = ['slug'=>$slug,...self::authorAttributes([$actor->id]),'expiryDate'=>null,'postDate'=>null];
+        $placement = $plan['example']['placement'] ?? null;
+        if ($example->getSection()->type === Section::TYPE_STRUCTURE || $placement !== null) {
+            $source = Entry::find()->id($exampleId)->siteId($siteId)->sectionId($sectionId)->typeId($typeId)->one();
+            if (!$placement || !$source || !$source->canView($actor) || $uri !== $placement['prefix'].$slug) {
+                throw new RuntimeException('The destination does not match the synchronized Structure example.');
+            }
+            StructurePlacement::validate($source,$placement,$actor);
+            if ($captured) {
+                $example->setParent($source->getParent());
+                $example->placeInStructure = true;
+            } else {
+                $attributes['parent'] = $source->getParent();
+                $attributes['placeInStructure'] = true;
+            }
+        }
         $values = $plan['values'];
         foreach ($plan['omit_on_create'] as $handle) { $values[$handle] = null; }
         foreach ($values as $handle=>$value) {
-            if (isset($matrix[$handle])) { continue; }
+            if (isset($matrix[$handle]) || str_starts_with($handle,'seomatic:')) { continue; }
             if (str_starts_with($handle,'label:')) { continue; }
             if ($handle === 'title' && $example->getType()->hasTitleField && is_string($value) && trim($value) !== '') {
                 $attributes['title'] = $value;
@@ -538,6 +587,12 @@ final class DraftWriter
                 if (isset($plan['example']['fields'][$handle])) { $plan['example']['fields'][$handle]['value'] = []; }
                 continue;
             }
+            if ($value !== null && isset($plan['category_groups'][$handle])) {
+                $id = NativeField::resolveCategory($field,$plan['category_groups'][$handle],$value,$actor,$siteId);
+                $attributes['fieldValues'][$handle] = $plan['category_ids'][$handle] = [$id];
+                if (isset($plan['example']['fields'][$handle])) { $plan['example']['fields'][$handle]['value'] = [$id]; }
+                continue;
+            }
             if ($value !== null && isset($plan['asset_volumes'][$handle])) {
                 $id = NativeField::resolveImage($field,$plan['asset_volumes'][$handle],$value,$actor,$siteId);
                 $attributes['fieldValues'][$handle] = $plan['asset_ids'][$handle] = [$id];
@@ -547,18 +602,22 @@ final class DraftWriter
             $type = NativeField::valueType($field);
             if ($field instanceof \verbb\hyper\fields\HyperField) {
                 if (!HyperLink::available($example,$field) || ($value === null && (NativeField::layoutElement($example,$field)->required || $field->minLinks))
-                    || ($value !== null && !in_array($handle,$plan['url_fields'] ?? [],true))) {
+                    || ($value !== null && !in_array($handle,$plan[HyperLink::valueType($example,$field).'_fields'] ?? [],true))) {
                     throw new RuntimeException('The mapped Hyper field changed or cannot be omitted.');
                 }
                 $attributes['fieldValues'][$handle] = $value === null ? [] : HyperLink::change($example,$field,'linkValue',$value);
                 continue;
             }
             if ($type === 'rich_text' && isset($articleHashes[$handle])) {
+                if (isset($embedded[$handle])) {
+                    $value = EmbeddedArticle::merge($embedded[$handle],$embedded[$handle],$value);
+                }
                 $attributes['fieldValues'][$handle] = $plan['example']['fields'][$handle]['value'] = $value;
                 continue;
             }
             if ($type === 'rich_text' && $value === null && !NativeField::layoutElement($example,$field)->required) {
                 $attributes['fieldValues'][$handle] = null;
+                unset($plan['example']['fields'][$handle]['embedded']);
                 if (isset($plan['example']['fields'][$handle])) { $plan['example']['fields'][$handle]['value'] = null; }
                 continue;
             }
@@ -581,6 +640,7 @@ final class DraftWriter
             $attributes['fieldValues'][$handle] = $value;
         }
 
+        foreach (self::seoValues($example,$values) as $name=>$settings) { $attributes['fieldValues'][$name] = $settings; }
         if (!is_dir($directory) && !mkdir($directory,0700,true) && !is_dir($directory)) { throw new RuntimeException('Draft storage unavailable.'); }
         $path = $directory.'/'.hash('sha256',json_encode([$siteId,$uri],JSON_THROW_ON_ERROR));
         $lock = fopen($path.'.lock','c');
@@ -601,6 +661,7 @@ final class DraftWriter
                     throw new RuntimeException('The retained entry belongs to another delivery language.');
                 }
                 $existing = Entry::find()->uid($record['uid'])->siteId($siteId)->drafts(null)->status(null)->one();
+                if ($existing && $placement) { StructurePlacement::validate($existing,$placement,$actor); }
                 if ($record['identity'] !== $identity || isset($record['pending'])) {
                     if (!$existing || empty($record['committed']) || ($record['owner'] ?? null) !== $owner ||
                         $delivery['version_number'] <= $record['version'] || $record['identity'][3] === $identity[3] ||
@@ -626,7 +687,13 @@ final class DraftWriter
                     }
                     $verifiedRich = [];
                     foreach ($articleHashes as $handle=>$hash) {
-                        $current = hash('sha256',(string)self::fieldValue($existing,$handle,$plan));
+                        $html = (string)self::fieldValue($existing,$handle,$plan);
+                        if (isset($embedded[$handle])) {
+                            if (!EmbeddedArticle::owned($existing,$handle,$html)) { throw new RuntimeException('The embedded entries changed ownership.'); }
+                            $verifiedRich[$handle] = $plan['values'][$handle] = EmbeddedArticle::merge($embedded[$handle],$html,$plan['values'][$handle]);
+                            $articleHashes[$handle] = $hash = hash('sha256',$verifiedRich[$handle]);
+                        }
+                        $current = hash('sha256',$html);
                         $prior = $record['article_hashes'][$handle] ?? null;
                         if ($current !== $hash && $current !== $prior) {
                             throw new RuntimeException('The formatted article changed outside NOVA. Review the body before updating it.');
@@ -674,6 +741,7 @@ final class DraftWriter
                 $record = ['uid'=>StringHelper::UUID(),'identity'=>$identity,'version'=>$delivery['version_number'],'owner'=>$owner];
             }
             foreach ($liveDesignFields as $handle=>$saved) {
+                if ($saved['type'] === \craft\fields\Matrix::class) { continue; }
                 $field = $example->getFieldLayout()->getFieldByHandle($handle);
                 if (!$field || $field::class !== $saved['type'] || !in_array($field::class,NativeField::RICH_TEXT_TYPES,true) || $field->uid !== $saved['uid']
                     || NativeField::instanceId($example,$field) !== $saved['instance']
@@ -700,7 +768,7 @@ final class DraftWriter
             self::bindFamily($path,$record,$delivery,$group,$owner,$url,$language,$example,$actor);
             self::store($path,$record);
             $matrixFields = array_filter($plan['example']['fields'] ?? [],static fn ($field)=>$field['type'] === \craft\fields\Matrix::class);
-            $draft = Craft::$app->getDb()->transaction(function () use ($elements,$example,$attributes,$record,$uri,$actor,$captured,$publish,$url,$matrixFields,$plan,$labels) {
+            $draft = Craft::$app->getDb()->transaction(function () use ($elements,$example,$attributes,&$record,$uri,$actor,$captured,$publish,$url,$matrixFields,$plan,$labels,$embedded,&$verifiedRich) {
                 if ($captured) {
                     $draft = $example;
                     Craft::configure($draft,$attributes+['uid'=>$record['uid']]);
@@ -719,6 +787,10 @@ final class DraftWriter
                             'creatorId'=>$actor->id,'draftName'=>$name,'markAsSaved'=>true];
                     }
                     $draft = $elements->duplicateElement($example,$attributes+['uid'=>$record['uid']],false,true);
+                    if ($matrixFields && !empty($plan['example']['matrixSources'])) {
+                        $draft->setFieldValues(self::restoreFields($draft,$matrixFields,$plan['example']['matrixSources']));
+                        if (!$elements->saveElement($draft)) { throw self::saveError($draft,'Could not save the duplicated Matrix layout.'); }
+                    }
                     if (version_compare(Craft::$app->getVersion(),'4.0','>=') && version_compare(Craft::$app->getVersion(),'5.0','<')) {
                         // Craft 4 shares Matrix ownership when duplicating into a draft. NOVA creates a new independent entry.
                         foreach (Plugin::layoutFields($example->getFieldLayout()) as $field) {
@@ -750,17 +822,39 @@ final class DraftWriter
                         throw new RuntimeException('Craft could not publish the entry at the requested URL.');
                     }
                 }
+                if (isset($plan['example']['placement'])) {
+                    $placed = Entry::find()->id($draft->id)->siteId($draft->siteId)->drafts(null)->status(null)->one();
+                    if (!$placed || $placed->uri !== $uri) { throw new RuntimeException('Could not verify the Structure destination.'); }
+                    StructurePlacement::validate($placed,$plan['example']['placement'],$actor);
+                }
                 $structured = $matrixFields + array_filter($plan['example']['fields'] ?? [],static fn ($field)=>
                     in_array($field['type'],[...NativeField::RELATION_TYPES,...self::OPTION_FIELDS,...NativeField::RICH_TEXT_TYPES],true));
                 if ($structured) {
                     $saved = Entry::find()->id($draft->id)->siteId($draft->siteId)->drafts(null)->status(null)->one();
                     $stored = !$saved ? [] : (!empty($plan['example']['nativeDuplicate'])
-                        ? self::captureRichFields($saved) : self::captureFields($saved));
+                        ? self::captureRichFields($saved) + ($matrixFields ? self::matrixRoots($saved)['fields'] : []) : self::captureFields($saved));
+                    foreach ($embedded as $handle=>$design) {
+                        $html = $stored[$handle]['value'] ?? '';
+                        $anchors = EmbeddedArticle::anchors($html);
+                        if (!$anchors || empty($stored[$handle]['embedded']) ||
+                            array_intersect_key($anchors['positions'],EmbeddedArticle::anchors($design)['positions'])) {
+                            throw new RuntimeException('Craft did not create independently owned embedded entries.');
+                        }
+                        $structured[$handle]['value'] = EmbeddedArticle::withCopiedIds($structured[$handle]['value'],$anchors);
+                        $record['article_hashes'][$handle] = hash('sha256',$html);
+                        if (isset($plan['values'][$handle])) { $record['verified_rich'][$handle] = $verifiedRich[$handle] = $html; }
+                    }
                     foreach ($structured as $handle=>$field) {
                         if (json_encode(TemplateSync::canonical($stored[$handle] ?? null),JSON_THROW_ON_ERROR)
                             !== json_encode(TemplateSync::canonical($field),JSON_THROW_ON_ERROR)) {
                             throw new RuntimeException('Craft did not retain the synchronized field content.');
                         }
+                    }
+                }
+                foreach ($plan['values'] as $handle=>$value) {
+                    if (str_starts_with($handle,'seomatic:')) {
+                        $saved = Entry::find()->id($draft->id)->siteId($draft->siteId)->drafts(null)->status(null)->one();
+                        if (!$saved || self::fieldValue($saved,$handle,$plan) !== $value) { throw new RuntimeException('Craft did not retain the SEO override.'); }
                     }
                 }
                 if ($labels) {
@@ -787,8 +881,10 @@ final class DraftWriter
                 throw new RuntimeException('The mapped fields changed during update recovery.');
             }
             $blockEdits = [];
+            foreach (self::seoValues($entry,$values) as $name=>$settings) { $entry->setFieldValue($name,$settings); }
             foreach ($values as $handle=>$value) {
                 if (str_starts_with($handle,'label:')) { continue; }
+                if (str_starts_with($handle,'seomatic:')) { continue; }
                 if (str_starts_with($handle,'matrix:')) {
                     if ($current[$handle] === $value) { continue; }
                     [$source,$child] = array_slice(explode(':',$handle),-2);
@@ -796,7 +892,10 @@ final class DraftWriter
                     if (!$block->canSave(Craft::$app->getUser()->getIdentity())) { throw new RuntimeException('The posting user cannot edit this Matrix block.'); }
                     if ($child === 'title') { $block->title = $value; }
                     else {
-                        if ($block->getFieldLayout()->getFieldByHandle($child) instanceof \craft\fields\Link) {
+                        $field = $block->getFieldLayout()->getFieldByHandle($child);
+                        if ($field instanceof \verbb\hyper\fields\HyperField) {
+                            $value = HyperLink::change($block,$field,'linkValue',$value);
+                        } elseif ($field instanceof \craft\fields\Link) {
                             $link = $block->getFieldValue($child);
                             if ($link && $link->getValue() && $link->getType() !== 'url') {
                                 throw new RuntimeException('The mapped Matrix link now uses another destination type.');
@@ -808,6 +907,10 @@ final class DraftWriter
                     continue;
                 }
                 if ($handle === 'title') { $entry->title = $value; continue; }
+                if (isset($plan['category_ids'][$handle])) {
+                    $entry->setFieldValue($handle,$plan['category_ids'][$handle]);
+                    continue;
+                }
                 if (isset($plan['asset_ids'][$handle])) {
                     $entry->setFieldValue($handle,$plan['asset_ids'][$handle]);
                     continue;
@@ -867,6 +970,27 @@ final class DraftWriter
         return $saved;
     }
 
+    private static function seoValues(Entry $entry,array $values): array
+    {
+        $result = [];
+        foreach ($values as $handle=>$value) {
+            if (!str_starts_with($handle,'seomatic:')) { continue; }
+            [, $name, $property] = explode(':',$handle);
+            $field = $entry->getFieldLayout()->getFieldByHandle($name);
+            if (!$field instanceof \nystudio107\seomatic\fields\SeoSettings || !in_array($property,['seoTitle','seoDescription'],true)
+                || !is_string($value) || trim($value) === '' || strpbrk(html_entity_decode($value,ENT_QUOTES|ENT_HTML5,'UTF-8'),'{}<>') !== false) {
+                throw new RuntimeException('An SEO override requires plain text and an available SEOmatic field.');
+            }
+            $bundle = $entry->getFieldValue($name);
+            if (($bundle->metaBundleSettings->{$property.'Source'} ?? null) !== 'fromCustom') {
+                throw new RuntimeException('The SEO override now inherits its value. Review the saved layout.');
+            }
+            $result[$name] ??= $field->serializeValue($bundle,$entry);
+            $result[$name]['metaGlobalVars'][$property] = $value;
+        }
+        return $result;
+    }
+
     private static function withLabel(Entry $entry,string $parent,?string $value,array $pending = []): ?array
     {
         $field = $entry->getFieldLayout()->getFieldByHandle($parent);
@@ -898,12 +1022,17 @@ final class DraftWriter
         $values = [];
         foreach ($plan['values'] as $handle=>$value) {
             $native = self::fieldValue($entry,$handle,$plan);
-            if (isset($plan['asset_volumes'][$handle])) {
+            if (isset($plan['category_groups'][$handle])) {
+                $categories = $native instanceof \craft\elements\db\CategoryQuery ? (clone $native)->all() : [];
+                $native = count($categories) === 1 && $categories[0]->getGroup()->uid === $plan['category_groups'][$handle] ? $categories[0]->getUrl() : null;
+            } elseif (isset($plan['asset_volumes'][$handle])) {
                 $assets = $native instanceof \craft\elements\db\AssetQuery ? (clone $native)->all() : [];
                 $native = count($assets) === 1 && $assets[0]->getVolume()->uid === $plan['asset_volumes'][$handle] ? NativeField::imageUrl($assets[0],$entry->siteId) : null;
             } elseif (in_array($handle,$plan['url_fields'] ?? [],true)) {
                 $native = $native instanceof \verbb\hyper\models\LinkCollection ? $native->first()?->linkValue
                     : ($native instanceof \craft\fields\data\LinkData && $native->getType() === 'url' ? $native->getValue() : null);
+            } elseif ($native instanceof \verbb\hyper\models\LinkCollection && in_array($handle,$plan['email_fields'] ?? [],true)) {
+                $native = $native->first()?->linkValue;
             } elseif ($native instanceof \craft\fields\data\LinkData && in_array($handle,$plan['email_fields'] ?? [],true)) {
                 $href = $native->getValue();
                 $native = $native->getType() === 'email' && strncasecmp($href,'mailto:',7) === 0
@@ -919,6 +1048,10 @@ final class DraftWriter
 
     public static function fieldValue(Entry $entry,string $handle,array $plan): mixed
     {
+        if (str_starts_with($handle,'seomatic:')) {
+            [, $name, $property] = explode(':',$handle);
+            return $entry->getFieldValue($name)->metaGlobalVars->$property ?? null;
+        }
         if (str_starts_with($handle,'label:')) {
             $link = self::fieldValue($entry,substr($handle,6),$plan);
             if ($link instanceof \verbb\hyper\models\LinkCollection) { return $link->first()?->linkText ?? ''; }

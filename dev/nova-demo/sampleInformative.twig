@@ -1,0 +1,14 @@
+<main>
+<h1>{{ entry.title }}</h1>
+<div>{{ entry.sampleIntro|raw }}</div>
+<article>
+{% for chunk in entry.sampleArticle.chunks %}
+{% if chunk.type == 'entry' %}
+<a href="{{ chunk.entry.demoHyperCta.url }}">{{ chunk.entry.demoHyperCta.text }}</a>
+{% else %}
+{{ chunk.html|raw }}
+{% endif %}
+{% endfor %}
+</article>
+{% if entry.sampleColumns is defined %}{% for column in entry.sampleColumns.all() %}<section>{{ column.sampleCopy|raw }}</section>{% endfor %}{% endif %}
+</main>

@@ -84,6 +84,18 @@ try {
         ['projectDetails'=>true,'embedded'=>true],['projectDetails'=>'rich_text','embedded'=>'formatted_example'])['purposes'];
     check(isset($articleMenu['projectDetails']['content']) && !isset($articleMenu['embedded']['content']),
         'Complete article mapping requires a captured formatted field.');
+    check(!isset($articleMenu['embedded']['intro']) && !isset($articleMenu['embedded']['custom']),
+        'Embedded entries must not accept whole-field replacements.');
+    $formatted = ['description'=>'rich_text','article'=>'rich_text','summary'=>'rich_text'];
+    $optional = array_fill_keys(array_keys($formatted),true);
+    $changes = ['description'=>['purpose'=>'intro'],'article'=>['purpose'=>'content'],
+        'summary'=>['purpose'=>'custom','label'=>'Short summary','instructions'=>'Write one paragraph.']];
+    LayoutRules::handle($dir,['formatted'],'description',['contentType'=>'service','changes'=>json_encode($changes)] + $batch,$optional,$formatted);
+    $projected = LayoutRules::handle($dir,['formatted'],'description',['contentType'=>'service'] + $project,$optional,$formatted)['template'];
+    check(array_column($projected['definition']['fields'],'purpose') === ['Complete formatted article','Introduction','Short summary']
+        && array_column($projected['definition']['fields'],'value_type') === array_fill(0,3,'rich_text')
+        && array_column($projected['mapping']['source_hints'],'source_fields') === [['content']],
+        'Only the complete article should request the full content source.');
     $richInventory = array_fill_keys(array_keys(\InSpace\NovaCraft\RichText::fields('projectDetails',
         '<h2>Services</h2><h3>Local <em>projects</em></h3><p>Recent work</p>')),true);
     $richMenu = LayoutRules::handle($dir,$roleScope,$richHeading,['contentType'=>'category'] + $read,$richInventory)['purposes'];
